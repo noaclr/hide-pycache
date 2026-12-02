@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_ENABLED_PRESETS,
+  ExcludeMap,
   HidePycacheConfig,
   mergeUniquePatterns,
   normalizePattern,
@@ -33,6 +34,12 @@ describe('normalizePattern', () => {
     assert.equal(normalizePattern('build\\'), '**/build');
   });
 
+  it('keeps explicit root-relative prefixes scoped to root and collapses slashes', () => {
+    assert.equal(normalizePattern('./dist'), 'dist');
+    assert.equal(normalizePattern('/README.md'), 'README.md');
+    assert.equal(normalizePattern('src//generated/'), 'src/generated');
+  });
+
   it('preserves explicit globs and path-based patterns', () => {
     assert.equal(normalizePattern('**/*.pyc'), '**/*.pyc');
     assert.equal(normalizePattern('src/generated/**'), 'src/generated/**');
@@ -40,10 +47,14 @@ describe('normalizePattern', () => {
     assert.equal(normalizePattern('.cache/{a,b}'), '.cache/{a,b}');
   });
 
-  it('returns null for empty or whitespace-only inputs', () => {
+  it('returns null for empty, dot-only, or non-string inputs', () => {
     assert.equal(normalizePattern(''), null);
     assert.equal(normalizePattern('   '), null);
     assert.equal(normalizePattern('///'), null);
+    assert.equal(normalizePattern('.'), null);
+    assert.equal(normalizePattern('..'), null);
+    assert.equal(normalizePattern(null), null);
+    assert.equal(normalizePattern(42), null);
   });
 });
 
@@ -74,17 +85,20 @@ describe('normalizePresetList', () => {
 });
 
 describe('toResourceExcludePattern', () => {
-  it('normalizes slashes and trims leading/trailing separators', () => {
+  it('normalizes slashes, keeps root items root-scoped, and escapes literal glob chars', () => {
     assert.equal(toResourceExcludePattern('src\\generated\\'), 'src/generated');
     assert.equal(toResourceExcludePattern('/docs/drafts/'), 'docs/drafts');
+    assert.equal(toResourceExcludePattern('README.md'), './README.md');
+    assert.equal(toResourceExcludePattern('app/blog/[slug]'), 'app/blog/[[]slug[]]');
     assert.equal(toResourceExcludePattern('   '), null);
   });
 });
 
 describe('toGlobalResourceExcludePattern', () => {
-  it('extracts basename and converts to a global recursive glob', () => {
+  it('extracts basename, escapes literal glob chars, and builds a recursive glob', () => {
     assert.equal(toGlobalResourceExcludePattern('src\\generated\\'), '**/generated');
     assert.equal(toGlobalResourceExcludePattern('.vscode'), '**/.vscode');
+    assert.equal(toGlobalResourceExcludePattern('app/blog/[slug]'), '**/[[]slug[]]');
     assert.equal(toGlobalResourceExcludePattern('   '), null);
   });
 });
@@ -135,7 +149,7 @@ describe('resolveDesiredPatterns', () => {
 
 describe('reconcileExcludes', () => {
   it('adds desired patterns while preserving unrelated user entries', () => {
-    const current = { '**/.git': true, '**/custom': false };
+    const current: ExcludeMap = { '**/.git': true, '**/custom': false };
     const result = reconcileExcludes(current, [], ['**/__pycache__', '**/.venv']);
 
     assert.equal(result.changed, true);
@@ -148,8 +162,40 @@ describe('reconcileExcludes', () => {
     assert.deepEqual(result.nextManaged, ['**/__pycache__', '**/.venv']);
   });
 
+  it('never overwrites user false overrides, when clauses, or adopts pre-existing user true rules', () => {
+    const current: ExcludeMap = {
+      '**/__pycache__': false,
+      '**/*.js': { when: '$(basename).ts' },
+      '**/.DS_Store': true,
+    };
+
+    const synced = reconcileExcludes(current, [], [
+      '**/__pycache__',
+      '**/*.js',
+      '**/.DS_Store',
+      '**/.pytest_cache',
+    ]);
+    assert.equal(synced.changed, true);
+    assert.deepEqual(synced.nextExcludes, {
+      '**/__pycache__': false,
+      '**/*.js': { when: '$(basename).ts' },
+      '**/.DS_Store': true,
+      '**/.pytest_cache': true,
+    });
+    assert.deepEqual(synced.nextManaged, ['**/.pytest_cache']);
+
+    const disabled = reconcileExcludes(synced.nextExcludes, synced.nextManaged, []);
+    assert.equal(disabled.changed, true);
+    assert.deepEqual(disabled.nextExcludes, {
+      '**/__pycache__': false,
+      '**/*.js': { when: '$(basename).ts' },
+      '**/.DS_Store': true,
+    });
+    assert.deepEqual(disabled.nextManaged, []);
+  });
+
   it('removes only previously managed patterns when disabled or removed', () => {
-    const current = {
+    const current: ExcludeMap = {
       '**/.git': true,
       '**/__pycache__': true,
       '**/.venv': true,
@@ -162,13 +208,5 @@ describe('reconcileExcludes', () => {
       '**/__pycache__': true,
     });
     assert.deepEqual(result.nextManaged, ['**/__pycache__']);
-  });
-
-  it('does not delete a pattern if the user explicitly set it to false', () => {
-    const current = { '**/__pycache__': false };
-    const result = reconcileExcludes(current, ['**/__pycache__'], []);
-
-    assert.equal(result.changed, false);
-    assert.deepEqual(result.nextExcludes, { '**/__pycache__': false });
   });
 });

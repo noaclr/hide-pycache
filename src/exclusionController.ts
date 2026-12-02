@@ -1,5 +1,6 @@
 import {
   DEFAULT_ENABLED_PRESETS,
+  ExcludeMap,
   HidePycacheConfig,
   PRESET_DEFINITIONS,
   PresetKey,
@@ -28,8 +29,8 @@ export interface DisposableLike {
 }
 
 export interface ScopedExcludes {
-  globalValue?: Record<string, boolean>;
-  workspaceValue?: Record<string, boolean>;
+  globalValue?: ExcludeMap;
+  workspaceValue?: ExcludeMap;
 }
 
 export interface ScopedStringArray {
@@ -44,7 +45,14 @@ export interface HostMemento {
 
 export interface ExclusionHost {
   hasWorkspace(): boolean;
+  onManagedStateChanged?(state: {
+    globalFiles: string[];
+    globalSearch: string[];
+    workspaceFiles: string[];
+    workspaceSearch: string[];
+  }): void;
   getExtensionConfig(): HidePycacheConfig;
+  getGlobalExtensionConfig(): HidePycacheConfig;
   inspectExtensionArray(key: 'additionalPatterns' | 'disabledPatterns'): ScopedStringArray;
   updateExtensionConfig(
     key: keyof HidePycacheConfig,
@@ -54,17 +62,17 @@ export interface ExclusionHost {
   inspectExcludes(section: 'files' | 'search'): ScopedExcludes;
   updateExcludes(
     section: 'files' | 'search',
-    value: Record<string, boolean> | undefined,
+    value: ExcludeMap | undefined,
     scope: ResolvedScope
   ): PromiseLike<void>;
-  getState(): HostMemento;
+  getGlobalState(): HostMemento;
+  getWorkspaceState(): HostMemento;
 }
 
 export class ExclusionController {
   private readonly host: ExclusionHost;
   private readonly onDidChangeListeners = new Set<() => void>();
-  private syncQueue: Promise<void> = Promise.resolve();
-  private isWritingExcludes = false;
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(host: ExclusionHost) {
     this.host = host;
@@ -79,8 +87,13 @@ export class ExclusionController {
     };
   }
 
-  public get isInternalWrite(): boolean {
-    return this.isWritingExcludes;
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task, task);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
   }
 
   public resolveScope(setting?: TargetScopeSetting): ResolvedScope {
@@ -103,59 +116,77 @@ export class ExclusionController {
   }
 
   public sync(): Promise<void> {
-    this.syncQueue = this.syncQueue
-      .then(() => this.performSync())
-      .catch((err) => {
-        console.error('[hide-pycache] sync failed:', err);
-      });
-    return this.syncQueue;
+    return this.enqueue(() => this.performSync()).catch((err) => {
+      console.error('[hide-pycache] sync failed:', err);
+    });
   }
 
   private async performSync(): Promise<void> {
     const config = this.host.getExtensionConfig();
+    const globalConfig = this.host.getGlobalExtensionConfig();
     const primaryScope = this.resolveScope(config.targetScope);
     const hasWorkspace = this.host.hasWorkspace();
 
     const inspectedAdd = this.host.inspectExtensionArray('additionalPatterns');
+    const inspectedDis = this.host.inspectExtensionArray('disabledPatterns');
     const globalAdditional = inspectedAdd.globalValue ?? [];
     const wsAdditional = inspectedAdd.workspaceValue ?? [];
+    const globalDisabled = inspectedDis.globalValue ?? [];
 
     let desiredGlobalFiles: string[];
+    let desiredGlobalSearch: string[];
     let desiredWsFiles: string[];
+    let desiredWsSearch: string[];
 
-    if (primaryScope === 'global') {
+    if (globalConfig.targetScope === 'global') {
       desiredGlobalFiles = resolveDesiredPatternsForInputs(
-        config.enabled,
-        config.presets,
+        globalConfig.enabled,
+        globalConfig.presets,
         globalAdditional,
-        config.disabledPatterns
+        globalDisabled
       );
-      desiredWsFiles = hasWorkspace
-        ? resolveDesiredPatternsForInputs(
-            config.enabled,
-            [],
-            wsAdditional,
-            config.disabledPatterns
-          )
-        : [];
+      desiredGlobalSearch = globalConfig.syncSearchExclude ? desiredGlobalFiles : [];
     } else {
       desiredGlobalFiles = [];
-      desiredWsFiles = resolveDesiredPatterns(config);
+      desiredGlobalSearch = [];
     }
 
-    const desiredGlobalSearch = config.syncSearchExclude ? desiredGlobalFiles : [];
-    const desiredWsSearch = config.syncSearchExclude ? desiredWsFiles : [];
+    if (hasWorkspace) {
+      if (primaryScope === 'workspace') {
+        desiredWsFiles = resolveDesiredPatterns(config);
+      } else {
+        desiredWsFiles = resolveDesiredPatternsForInputs(
+          config.enabled,
+          [],
+          wsAdditional,
+          config.disabledPatterns
+        );
+      }
+      desiredWsSearch = config.syncSearchExclude ? desiredWsFiles : [];
+    } else {
+      desiredWsFiles = [];
+      desiredWsSearch = [];
+    }
 
-    const state = this.host.getState();
-    let prevGlobalFiles = state.get<string[]>(STATE_KEY_GLOBAL_FILES, []);
-    let prevGlobalSearch = state.get<string[]>(STATE_KEY_GLOBAL_SEARCH, []);
-    let prevWsFiles = state.get<string[]>(STATE_KEY_WS_FILES, []);
-    let prevWsSearch = state.get<string[]>(STATE_KEY_WS_SEARCH, []);
+    const globalState = this.host.getGlobalState();
+    const wsState = this.host.getWorkspaceState();
 
-    const legacyFiles = state.get<string[]>(LEGACY_KEY_FILES, []);
-    const legacySearch = state.get<string[]>(LEGACY_KEY_SEARCH, []);
+    let prevGlobalFiles = globalState.get<string[]>(STATE_KEY_GLOBAL_FILES, []);
+    let prevGlobalSearch = globalState.get<string[]>(STATE_KEY_GLOBAL_SEARCH, []);
+    let prevWsFiles = wsState.get<string[]>(STATE_KEY_WS_FILES, []);
+    let prevWsSearch = wsState.get<string[]>(STATE_KEY_WS_SEARCH, []);
+
+    const wsLegacyGlobalFiles = wsState.get<string[]>(STATE_KEY_GLOBAL_FILES, []);
+    const wsLegacyGlobalSearch = wsState.get<string[]>(STATE_KEY_GLOBAL_SEARCH, []);
+    if (wsLegacyGlobalFiles.length > 0 || wsLegacyGlobalSearch.length > 0) {
+      prevGlobalFiles = Array.from(new Set([...prevGlobalFiles, ...wsLegacyGlobalFiles]));
+      prevGlobalSearch = Array.from(new Set([...prevGlobalSearch, ...wsLegacyGlobalSearch]));
+    }
+
+    const legacyFiles = wsState.get<string[]>(LEGACY_KEY_FILES, []);
+    const legacySearch = wsState.get<string[]>(LEGACY_KEY_SEARCH, []);
     if (legacyFiles.length > 0 || legacySearch.length > 0) {
-      const legacyScope = state.get<ResolvedScope>(LEGACY_KEY_SCOPE, 'workspace');
+      const legacyScope = wsState.get<ResolvedScope>(LEGACY_KEY_SCOPE, 'workspace');
       if (legacyScope === 'workspace') {
         prevWsFiles = Array.from(new Set([...prevWsFiles, ...legacyFiles]));
         prevWsSearch = Array.from(new Set([...prevWsSearch, ...legacySearch]));
@@ -163,28 +194,42 @@ export class ExclusionController {
         prevGlobalFiles = Array.from(new Set([...prevGlobalFiles, ...legacyFiles]));
         prevGlobalSearch = Array.from(new Set([...prevGlobalSearch, ...legacySearch]));
       }
-      await state.update(LEGACY_KEY_FILES, []);
-      await state.update(LEGACY_KEY_SEARCH, []);
     }
 
-    this.isWritingExcludes = true;
+    let nextGlobalFiles = prevGlobalFiles;
+    let nextGlobalSearch = prevGlobalSearch;
+    let globalOk = false;
     try {
-      const nextGlobalFiles = await this.applySectionPatch(
+      nextGlobalFiles = await this.applySectionPatch(
         'files',
         'global',
         prevGlobalFiles,
         desiredGlobalFiles
       );
-      const nextGlobalSearch = await this.applySectionPatch(
+      nextGlobalSearch = await this.applySectionPatch(
         'search',
         'global',
         prevGlobalSearch,
         desiredGlobalSearch
       );
+      await globalState.update(STATE_KEY_GLOBAL_FILES, nextGlobalFiles);
+      await globalState.update(STATE_KEY_GLOBAL_SEARCH, nextGlobalSearch);
+      if (wsLegacyGlobalFiles.length > 0) {
+        await wsState.update(STATE_KEY_GLOBAL_FILES, []);
+      }
+      if (wsLegacyGlobalSearch.length > 0) {
+        await wsState.update(STATE_KEY_GLOBAL_SEARCH, []);
+      }
+      globalOk = true;
+    } catch (err) {
+      console.error('[hide-pycache] global exclude sync failed:', err);
+    }
 
-      let nextWsFiles = prevWsFiles;
-      let nextWsSearch = prevWsSearch;
-      if (hasWorkspace) {
+    let nextWsFiles = prevWsFiles;
+    let nextWsSearch = prevWsSearch;
+    let wsOk = !hasWorkspace;
+    if (hasWorkspace) {
+      try {
         nextWsFiles = await this.applySectionPatch(
           'files',
           'workspace',
@@ -197,15 +242,25 @@ export class ExclusionController {
           prevWsSearch,
           desiredWsSearch
         );
+        await wsState.update(STATE_KEY_WS_FILES, nextWsFiles);
+        await wsState.update(STATE_KEY_WS_SEARCH, nextWsSearch);
+        wsOk = true;
+      } catch (err) {
+        console.error('[hide-pycache] workspace exclude sync failed:', err);
       }
-
-      await state.update(STATE_KEY_GLOBAL_FILES, nextGlobalFiles);
-      await state.update(STATE_KEY_GLOBAL_SEARCH, nextGlobalSearch);
-      await state.update(STATE_KEY_WS_FILES, nextWsFiles);
-      await state.update(STATE_KEY_WS_SEARCH, nextWsSearch);
-    } finally {
-      this.isWritingExcludes = false;
     }
+
+    if (globalOk && wsOk && (legacyFiles.length > 0 || legacySearch.length > 0)) {
+      await wsState.update(LEGACY_KEY_FILES, []);
+      await wsState.update(LEGACY_KEY_SEARCH, []);
+    }
+
+    this.host.onManagedStateChanged?.({
+      globalFiles: nextGlobalFiles,
+      globalSearch: nextGlobalSearch,
+      workspaceFiles: hasWorkspace ? nextWsFiles : [],
+      workspaceSearch: hasWorkspace ? nextWsSearch : [],
+    });
 
     for (const listener of this.onDidChangeListeners) {
       listener();
@@ -230,26 +285,35 @@ export class ExclusionController {
     return result.nextManaged;
   }
 
-  public async toggleEnabled(): Promise<boolean> {
-    const config = this.host.getExtensionConfig();
-    const next = !config.enabled;
-    const scope = this.resolveScope(config.targetScope);
-    await this.host.updateExtensionConfig('enabled', next, scope);
-    if (scope === 'global' && this.host.hasWorkspace()) {
-      await this.host.updateExtensionConfig('enabled', undefined, 'workspace');
-    }
-    await this.sync();
-    return next;
+  public toggleEnabled(): Promise<boolean> {
+    return this.enqueue(async () => {
+      const config = this.host.getExtensionConfig();
+      const next = !config.enabled;
+      const scope = this.resolveScope(config.targetScope);
+      const valueToWrite = scope === 'global' && next === true ? undefined : next;
+      await this.host.updateExtensionConfig('enabled', valueToWrite, scope);
+      if (scope === 'global' && this.host.hasWorkspace()) {
+        await this.host.updateExtensionConfig('enabled', undefined, 'workspace');
+      }
+      await this.performSync();
+      return next;
+    });
   }
 
-  public async togglePreset(key: PresetKey): Promise<boolean> {
-    const config = this.host.getExtensionConfig();
-    const nextValue = !isPresetEnabled(config.presets, key);
-    await this.setPreset(key, nextValue);
-    return nextValue;
+  public togglePreset(key: PresetKey): Promise<boolean> {
+    return this.enqueue(async () => {
+      const config = this.host.getExtensionConfig();
+      const nextValue = !isPresetEnabled(config.presets, key);
+      await this.applySetPreset(key, nextValue);
+      return nextValue;
+    });
   }
 
-  public async setPreset(key: PresetKey, value: boolean): Promise<void> {
+  public setPreset(key: PresetKey, value: boolean): Promise<void> {
+    return this.enqueue(() => this.applySetPreset(key, value));
+  }
+
+  private async applySetPreset(key: PresetKey, value: boolean): Promise<void> {
     const def = PRESET_DEFINITIONS.find((p) => p.key === key);
     if (!def) {
       throw new Error(`Unknown preset key: ${key}`);
@@ -263,23 +327,40 @@ export class ExclusionController {
     }
     const ordered = PRESET_DEFINITIONS.map((p) => p.key).filter((k) => nextSet.has(k));
     const scope = this.resolveScope(config.targetScope);
-    await this.host.updateExtensionConfig('presets', ordered, scope);
-    await this.sync();
+    const isDefault =
+      scope === 'global' &&
+      ordered.length === DEFAULT_ENABLED_PRESETS.length &&
+      ordered.every((k, i) => k === DEFAULT_ENABLED_PRESETS[i]);
+    await this.host.updateExtensionConfig('presets', isDefault ? undefined : ordered, scope);
+    if (scope === 'global' && this.host.hasWorkspace()) {
+      await this.host.updateExtensionConfig('presets', undefined, 'workspace');
+    }
+    await this.performSync();
   }
 
-  public async setAllPresets(value: boolean): Promise<void> {
-    const config = this.host.getExtensionConfig();
-    const scope = this.resolveScope(config.targetScope);
-    const next: PresetKey[] = value ? PRESET_DEFINITIONS.map((p) => p.key) : [];
-    await this.host.updateExtensionConfig('presets', next, scope);
-    await this.sync();
+  public setAllPresets(value: boolean): Promise<void> {
+    return this.enqueue(async () => {
+      const config = this.host.getExtensionConfig();
+      const scope = this.resolveScope(config.targetScope);
+      const next: PresetKey[] = value ? PRESET_DEFINITIONS.map((p) => p.key) : [];
+      await this.host.updateExtensionConfig('presets', next, scope);
+      if (scope === 'global' && this.host.hasWorkspace()) {
+        await this.host.updateExtensionConfig('presets', undefined, 'workspace');
+      }
+      await this.performSync();
+    });
   }
 
-  public async resetPresetsToDefaults(): Promise<void> {
-    const config = this.host.getExtensionConfig();
-    const scope = this.resolveScope(config.targetScope);
-    await this.host.updateExtensionConfig('presets', [...DEFAULT_ENABLED_PRESETS], scope);
-    await this.sync();
+  public resetPresetsToDefaults(): Promise<void> {
+    return this.enqueue(async () => {
+      const config = this.host.getExtensionConfig();
+      const scope = this.resolveScope(config.targetScope);
+      await this.host.updateExtensionConfig('presets', undefined, scope);
+      if (scope === 'global' && this.host.hasWorkspace()) {
+        await this.host.updateExtensionConfig('presets', undefined, 'workspace');
+      }
+      await this.performSync();
+    });
   }
 
   public getCustomPatternScope(raw: string): 'global' | 'workspace' | 'both' | null {
@@ -304,31 +385,52 @@ export class ExclusionController {
     return null;
   }
 
-  public async hideWorkspaceResource(
+  public hideWorkspaceResource(
     relativePath: string,
     scope: ResolvedScope = 'workspace'
   ): Promise<{ added: boolean; normalized: string | null; scope: ResolvedScope }> {
-    const effectiveScope: ResolvedScope =
-      scope === 'workspace' && !this.host.hasWorkspace() ? 'global' : scope;
-    const pattern =
-      effectiveScope === 'global'
-        ? toGlobalResourceExcludePattern(relativePath)
-        : toResourceExcludePattern(relativePath);
-    if (!pattern) {
-      return { added: false, normalized: null, scope: effectiveScope };
-    }
-    const res = await this.addAdditionalPattern(pattern, effectiveScope);
-    return { ...res, scope: effectiveScope };
+    return this.enqueue(async () => {
+      const effectiveScope: ResolvedScope =
+        scope === 'workspace' && !this.host.hasWorkspace() ? 'global' : scope;
+      const storedRaw =
+        effectiveScope === 'global'
+          ? toGlobalResourceExcludePattern(relativePath)
+          : toResourceExcludePattern(relativePath);
+      if (!storedRaw) {
+        return { added: false, normalized: null, scope: effectiveScope };
+      }
+      const res = await this.applyAddPattern(storedRaw, effectiveScope);
+      return { ...res, scope: effectiveScope };
+    });
   }
 
-  public async addAdditionalPattern(
+  public addAdditionalPattern(
     raw: string,
     scopeOverride?: ResolvedScope
   ): Promise<{ added: boolean; normalized: string | null }> {
+    return this.enqueue(() => this.applyAddPattern(raw, scopeOverride));
+  }
+
+  private formatStoredPattern(raw: string): { stored: string; normalized: string } | null {
     const normalized = normalizePattern(raw);
     if (!normalized) {
+      return null;
+    }
+    const trimmed = raw.trim().replace(/\\/g, '/');
+    const stored =
+      trimmed.startsWith('./') || trimmed.startsWith('/') ? `./${normalized}` : normalized;
+    return { stored, normalized };
+  }
+
+  private async applyAddPattern(
+    raw: string,
+    scopeOverride?: ResolvedScope
+  ): Promise<{ added: boolean; normalized: string | null }> {
+    const formatted = this.formatStoredPattern(raw);
+    if (!formatted) {
       return { added: false, normalized: null };
     }
+    const { stored: storedValue, normalized } = formatted;
 
     const config = this.host.getExtensionConfig();
     const targetScope: ResolvedScope = scopeOverride
@@ -346,7 +448,7 @@ export class ExclusionController {
 
     let changed = false;
     if (!existingNormalized.has(normalized)) {
-      const nextScoped = [...scopedList, normalized];
+      const nextScoped = [...scopedList, storedValue];
       await this.host.updateExtensionConfig('additionalPatterns', nextScoped, targetScope);
       changed = true;
     }
@@ -357,60 +459,87 @@ export class ExclusionController {
     }
 
     if (changed) {
-      await this.sync();
+      await this.performSync();
     }
     return { added: changed, normalized };
   }
 
-  public async removeAdditionalPattern(raw: string): Promise<boolean> {
-    const targetNorm = normalizePattern(raw);
-    if (!targetNorm) {
-      return false;
-    }
+  public removeAdditionalPattern(raw: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      const targetNorm = normalizePattern(raw);
+      if (!targetNorm) {
+        return false;
+      }
 
-    const removedAdd = await this.removeFromScopedArrays('additionalPatterns', targetNorm);
-    const removedDisabled = await this.removeFromScopedArrays('disabledPatterns', targetNorm);
+      const removedAdd = await this.removeFromScopedArrays('additionalPatterns', targetNorm);
+      const removedDisabled = await this.removeFromScopedArrays('disabledPatterns', targetNorm);
 
-    if (!removedAdd && !removedDisabled) {
-      return false;
-    }
+      if (!removedAdd && !removedDisabled) {
+        return false;
+      }
 
-    await this.sync();
-    return true;
+      await this.performSync();
+      return true;
+    });
   }
 
-  public async toggleAdditionalPattern(raw: string): Promise<boolean> {
-    const targetNorm = normalizePattern(raw);
-    if (!targetNorm) {
-      return false;
+  public toggleAdditionalPattern(raw: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      const targetNorm = normalizePattern(raw);
+      if (!targetNorm) {
+        return false;
+      }
+      const config = this.host.getExtensionConfig();
+      const disabledSet = new Set(
+        config.disabledPatterns
+          .map((p) => normalizePattern(p))
+          .filter((p): p is string => Boolean(p))
+      );
+      const nextEnabled = disabledSet.has(targetNorm);
+      await this.applySetAdditionalPatternEnabled(raw, nextEnabled);
+      return nextEnabled;
+    });
+  }
+
+  public setAdditionalPatternEnabled(raw: string, enabled: boolean): Promise<void> {
+    return this.enqueue(() => this.applySetAdditionalPatternEnabled(raw, enabled));
+  }
+
+  private async applySetAdditionalPatternEnabled(raw: string, enabled: boolean): Promise<void> {
+    const formatted = this.formatStoredPattern(raw);
+    if (!formatted) {
+      return;
+    }
+    const { stored, normalized: targetNorm } = formatted;
+
+    if (enabled) {
+      const removed = await this.removeFromScopedArrays('disabledPatterns', targetNorm);
+      if (removed) {
+        await this.performSync();
+      }
+      return;
     }
 
-    const config = this.host.getExtensionConfig();
-    const disabledSet = new Set(
-      config.disabledPatterns
-        .map((p) => normalizePattern(p))
-        .filter((p): p is string => Boolean(p))
-    );
+    const ownerScope = this.getCustomPatternScope(raw);
+    const targetScope: ResolvedScope =
+      ownerScope === 'workspace' && this.host.hasWorkspace()
+        ? 'workspace'
+        : ownerScope === 'global'
+          ? 'global'
+          : this.resolveScope();
 
-    let nowEnabled: boolean;
-    if (disabledSet.has(targetNorm)) {
-      await this.removeFromScopedArrays('disabledPatterns', targetNorm);
-      nowEnabled = true;
-    } else {
-      const scope = this.resolveScope(config.targetScope);
-      const inspected = this.host.inspectExtensionArray('disabledPatterns');
-      const scopedList =
-        (scope === 'workspace' ? inspected.workspaceValue : inspected.globalValue) ?? [];
+    const inspected = this.host.inspectExtensionArray('disabledPatterns');
+    const scopedList =
+      (targetScope === 'workspace' ? inspected.workspaceValue : inspected.globalValue) ?? [];
+    const alreadyDisabled = scopedList.some((p) => normalizePattern(p) === targetNorm);
+    if (!alreadyDisabled) {
       await this.host.updateExtensionConfig(
         'disabledPatterns',
-        [...scopedList, targetNorm],
-        scope
+        [...scopedList, stored],
+        targetScope
       );
-      nowEnabled = false;
+      await this.performSync();
     }
-
-    await this.sync();
-    return nowEnabled;
   }
 
   private async removeFromScopedArrays(

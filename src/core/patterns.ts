@@ -14,6 +14,10 @@ export type TargetScopeSetting = 'global' | 'workspace';
 
 export type UiLocationSetting = 'statusBar' | 'sidebar' | 'both' | 'none';
 
+export type ExcludeValue = boolean | { when: string };
+
+export type ExcludeMap = Record<string, ExcludeValue>;
+
 export interface PresetDefinition {
   readonly key: PresetKey;
   readonly label: string;
@@ -95,7 +99,7 @@ export const PRESET_DEFINITIONS: readonly PresetDefinition[] = [
   },
 ];
 
-export const VALID_PRESET_KEYS: ReadonlySet<PresetKey> = new Set(
+const VALID_PRESET_KEYS: ReadonlySet<PresetKey> = new Set(
   PRESET_DEFINITIONS.map((d) => d.key)
 );
 
@@ -113,8 +117,8 @@ export interface HidePycacheConfig {
   targetScope: TargetScopeSetting;
 }
 
-export interface ReconcileResult {
-  nextExcludes: Record<string, boolean>;
+interface ReconcileResult {
+  nextExcludes: ExcludeMap;
   nextManaged: string[];
   changed: boolean;
 }
@@ -151,11 +155,23 @@ export function normalizePresetList(raw: unknown): PresetKey[] {
   return [...DEFAULT_ENABLED_PRESETS];
 }
 
-export function normalizePattern(raw: string): string | null {
-  let cleaned = raw.trim().replace(/\\/g, '/');
-  cleaned = cleaned.replace(/\/+$/, '');
-  if (!cleaned) {
+export function escapeGlobSegment(segment: string): string {
+  return segment.replace(/([*?[\]{}])/g, '[$1]');
+}
+
+export function normalizePattern(raw: unknown): string | null {
+  if (typeof raw !== 'string') {
     return null;
+  }
+  let cleaned = raw.trim().replace(/\\/g, '/');
+  const explicitRootRelative = cleaned.startsWith('./') || cleaned.startsWith('/');
+  cleaned = cleaned.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '').replace(/\/{2,}/g, '/');
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return null;
+  }
+
+  if (explicitRootRelative) {
+    return cleaned;
   }
 
   const hasGlobOrSlash =
@@ -169,22 +185,37 @@ export function normalizePattern(raw: string): string | null {
 }
 
 export function toResourceExcludePattern(relativePath: string): string | null {
-  let cleaned = relativePath.trim().replace(/\\/g, '/');
-  cleaned = cleaned.replace(/^\/+/, '').replace(/\/+$/, '');
-  if (!cleaned) {
+  if (typeof relativePath !== 'string') {
     return null;
   }
-  return cleaned;
+  let cleaned = relativePath.trim().replace(/\\/g, '/');
+  cleaned = cleaned.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '').replace(/\/{2,}/g, '/');
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return null;
+  }
+  const escaped = cleaned
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => escapeGlobSegment(seg))
+    .join('/');
+  return escaped.includes('/') ? escaped : `./${escaped}`;
 }
 
 export function toGlobalResourceExcludePattern(relativePath: string): string | null {
-  const cleaned = toResourceExcludePattern(relativePath);
-  if (!cleaned) {
+  if (typeof relativePath !== 'string') {
+    return null;
+  }
+  let cleaned = relativePath.trim().replace(/\\/g, '/');
+  cleaned = cleaned.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '').replace(/\/{2,}/g, '/');
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
     return null;
   }
   const parts = cleaned.split('/').filter(Boolean);
   const base = parts[parts.length - 1];
-  return base ? normalizePattern(base) : null;
+  if (!base || base === '.' || base === '..') {
+    return null;
+  }
+  return `**/${escapeGlobSegment(base)}`;
 }
 
 export function mergeUniquePatterns(
@@ -193,7 +224,7 @@ export function mergeUniquePatterns(
   const merged: string[] = [];
   const seen = new Set<string>();
   for (const list of lists) {
-    if (!list) {
+    if (!Array.isArray(list)) {
       continue;
     }
     for (const raw of list) {
@@ -223,7 +254,7 @@ export function resolveDesiredPatternsForInputs(
 
   const desired: string[] = [];
   const seen = new Set<string>();
-  const activePresets = new Set(presets);
+  const activePresets = new Set(Array.isArray(presets) ? presets : []);
 
   const pushUnique = (pattern: string | null): void => {
     if (!pattern || seen.has(pattern)) {
@@ -242,17 +273,21 @@ export function resolveDesiredPatternsForInputs(
   }
 
   const disabledSet = new Set<string>();
-  for (const raw of disabledPatterns) {
-    const norm = normalizePattern(raw);
-    if (norm) {
-      disabledSet.add(norm);
+  if (Array.isArray(disabledPatterns)) {
+    for (const raw of disabledPatterns) {
+      const norm = normalizePattern(raw);
+      if (norm) {
+        disabledSet.add(norm);
+      }
     }
   }
 
-  for (const raw of additionalPatterns) {
-    const norm = normalizePattern(raw);
-    if (norm && !disabledSet.has(norm)) {
-      pushUnique(norm);
+  if (Array.isArray(additionalPatterns)) {
+    for (const raw of additionalPatterns) {
+      const norm = normalizePattern(raw);
+      if (norm && !disabledSet.has(norm)) {
+        pushUnique(norm);
+      }
     }
   }
 
@@ -269,12 +304,14 @@ export function resolveDesiredPatterns(config: HidePycacheConfig): string[] {
 }
 
 export function reconcileExcludes(
-  currentExcludes: Readonly<Record<string, boolean>> | undefined,
+  currentExcludes: Readonly<ExcludeMap> | undefined,
   previouslyManaged: readonly string[],
   desiredPatterns: readonly string[]
 ): ReconcileResult {
-  const nextExcludes: Record<string, boolean> = currentExcludes ? { ...currentExcludes } : {};
+  const nextExcludes: ExcludeMap = currentExcludes ? { ...currentExcludes } : {};
+  const prevSet = new Set(previouslyManaged);
   const desiredSet = new Set(desiredPatterns);
+  const nextManaged: string[] = [];
   let changed = false;
 
   for (const oldPattern of previouslyManaged) {
@@ -285,15 +322,20 @@ export function reconcileExcludes(
   }
 
   for (const pattern of desiredPatterns) {
-    if (nextExcludes[pattern] !== true) {
+    if (Object.prototype.hasOwnProperty.call(nextExcludes, pattern)) {
+      if (prevSet.has(pattern) && nextExcludes[pattern] === true) {
+        nextManaged.push(pattern);
+      }
+    } else {
       nextExcludes[pattern] = true;
+      nextManaged.push(pattern);
       changed = true;
     }
   }
 
   return {
     nextExcludes,
-    nextManaged: [...desiredPatterns],
+    nextManaged,
     changed,
   };
 }

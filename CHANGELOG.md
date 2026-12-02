@@ -2,6 +2,15 @@
 
 All notable changes to **Hide PyCache & Files** will be documented in this file.
 
+## [1.0.1] - 2026-12-02
+
+### Fixed
+- Automatically restore extension-managed `files.exclude` and `search.exclude` entries on deactivate/uninstall (with per-editor uninstall isolation, multi-window and same-workspace host tracking, `.code-workspace` support, and UTF-8 BOM / comment-preserving JSONC cleanup).
+- Preserve pre-existing user `files.exclude` rules, explicit `false` overrides, and `{ "when": ... }` clauses without overwriting or deleting them.
+- Store global managed pattern state in `globalState` instead of `workspaceState` so switching workspaces never orphans global excludes.
+- Prevent workspace overrides from clobbering global excludes in other open windows, and isolate workspace-only pauses to workspace `disabledPatterns`.
+- Keep root-level right-click **Hide in Workspace** scoped to workspace root (`./name`), escape literal glob characters in paths, hide context-only commands from Command Palette, and reduce VSIX size by excluding redundant bundled screenshots.
+
 ## [1.0.0] - 2026-12-02
 
 ### Added

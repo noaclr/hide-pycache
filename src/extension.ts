@@ -1,5 +1,10 @@
 import * as vscode from 'vscode';
 import {
+  cleanupManifestScopes,
+  registerActiveHost,
+  unregisterActiveHost,
+} from './core/managedStateStore';
+import {
   PRESET_DEFINITIONS,
   PresetKey,
   isPresetEnabled,
@@ -7,9 +12,10 @@ import {
 } from './core/patterns';
 import { ExclusionController, ResolvedScope } from './exclusionController';
 import { HiddenTreeDataProvider, HiddenTreeNode } from './hiddenTreeView';
-import { createVscodeHost } from './vscodeHost';
+import { createVscodeHost, getWorkspaceSettingsTarget } from './vscodeHost';
 
 interface ManageItem extends vscode.QuickPickItem {
+  id: string;
   action:
     | { type: 'toggleMaster' }
     | { type: 'togglePreset'; key: PresetKey }
@@ -39,10 +45,10 @@ function updateStatusBar(
 
   if (config.enabled) {
     statusBar.text = `$(eye-closed) ${activePatterns.length} hidden`;
-    statusBar.tooltip = `Hide PyCache: Hiding ${activePatterns.length} pattern(s) (${scope} scope)\nClick to manage or toggle`;
+    statusBar.tooltip = `Hide PyCache: Hiding ${activePatterns.length} pattern(s) (default ${scope} scope)\nClick to manage or toggle`;
   } else {
     statusBar.text = '$(eye) Hidden off';
-    statusBar.tooltip = `Hide PyCache: Disabled (${scope} scope)\nClick to manage or toggle`;
+    statusBar.tooltip = `Hide PyCache: Disabled (default ${scope} scope)\nClick to manage or toggle`;
   }
   statusBar.show();
 }
@@ -52,6 +58,7 @@ function buildManageItems(controller: ExclusionController): ManageItem[] {
   const items: ManageItem[] = [];
 
   items.push({
+    id: 'master',
     label: config.enabled
       ? '$(eye-closed) Hiding: Enabled'
       : '$(eye) Hiding: Disabled',
@@ -62,6 +69,7 @@ function buildManageItems(controller: ExclusionController): ManageItem[] {
   });
 
   items.push({
+    id: 'sep:presets',
     label: 'Built-in Presets',
     kind: vscode.QuickPickItemKind.Separator,
     action: { type: 'openSettings' },
@@ -70,6 +78,7 @@ function buildManageItems(controller: ExclusionController): ManageItem[] {
   for (const def of PRESET_DEFINITIONS) {
     const on = isPresetEnabled(config.presets, def.key);
     items.push({
+      id: `preset:${def.key}`,
       label: `${on ? '$(check)' : '$(circle-outline)'} ${def.label}`,
       description: def.description,
       action: { type: 'togglePreset', key: def.key },
@@ -78,6 +87,7 @@ function buildManageItems(controller: ExclusionController): ManageItem[] {
 
   if (config.additionalPatterns.length > 0) {
     items.push({
+      id: 'sep:custom',
       label: 'Custom Patterns',
       kind: vscode.QuickPickItemKind.Separator,
       action: { type: 'openSettings' },
@@ -100,6 +110,7 @@ function buildManageItems(controller: ExclusionController): ManageItem[] {
             ? 'Workspace'
             : 'Global';
       items.push({
+        id: `custom:${norm}`,
         label: `${on ? '$(check)' : '$(circle-outline)'} ${norm}`,
         description: `${scopeTag} · ${on ? 'Hidden' : 'Paused'}`,
         buttons: [REMOVE_BUTTON],
@@ -109,36 +120,42 @@ function buildManageItems(controller: ExclusionController): ManageItem[] {
   }
 
   items.push({
+    id: 'sep:actions',
     label: 'Quick Actions',
     kind: vscode.QuickPickItemKind.Separator,
     action: { type: 'openSettings' },
   });
 
   items.push({
+    id: 'action:add',
     label: '$(add) Add folder or glob pattern...',
     description: 'Hide another folder (e.g. dist, build) or glob',
     action: { type: 'addPattern' },
   });
 
   items.push({
+    id: 'action:enableAll',
     label: '$(check-all) Enable All Presets',
     description: 'Turn on every built-in preset',
     action: { type: 'enableAllPresets' },
   });
 
   items.push({
+    id: 'action:disableAll',
     label: '$(clear-all) Disable All Presets',
     description: 'Turn off every built-in preset',
     action: { type: 'disableAllPresets' },
   });
 
   items.push({
+    id: 'action:reset',
     label: '$(discard) Reset Presets to Defaults',
     description: 'Restore the 7 default cache and clutter presets',
     action: { type: 'resetPresets' },
   });
 
   items.push({
+    id: 'action:settings',
     label: '$(gear) Open Hide PyCache Settings',
     description: 'Configure presets, search.exclude sync, and scope',
     action: { type: 'openSettings' },
@@ -147,7 +164,10 @@ function buildManageItems(controller: ExclusionController): ManageItem[] {
   return items;
 }
 
-async function promptAddPattern(controller: ExclusionController): Promise<void> {
+async function promptAddPattern(
+  controller: ExclusionController,
+  scopeOverride?: ResolvedScope
+): Promise<void> {
   const input = await vscode.window.showInputBox({
     title: 'Hide Folder or Pattern',
     prompt:
@@ -162,7 +182,7 @@ async function promptAddPattern(controller: ExclusionController): Promise<void> 
     return;
   }
 
-  const { added, normalized } = await controller.addAdditionalPattern(input);
+  const { added, normalized } = await controller.addAdditionalPattern(input, scopeOverride);
   if (normalized) {
     const msg = added
       ? `Hiding "${normalized}"`
@@ -213,6 +233,8 @@ async function promptRemovePattern(
 
 function openManagerQuickPick(controller: ExclusionController): void {
   const qp = vscode.window.createQuickPick<ManageItem>();
+  let disposed = false;
+
   const setTitle = () => {
     const { scope } = controller.getStateSnapshot();
     qp.title =
@@ -220,20 +242,57 @@ function openManagerQuickPick(controller: ExclusionController): void {
         ? 'Hide PyCache & Files (Global)'
         : 'Hide PyCache & Files (Workspace)';
   };
-  setTitle();
+
+  const refresh = (preserveId?: string) => {
+    if (disposed) {
+      return;
+    }
+    const activeId = preserveId ?? qp.activeItems[0]?.id;
+    setTitle();
+    const nextItems = buildManageItems(controller);
+    qp.items = nextItems;
+    if (activeId) {
+      const match = nextItems.find((item) => item.id === activeId);
+      if (match) {
+        qp.activeItems = [match];
+      }
+    }
+  };
+
+  refresh();
   qp.placeholder = 'Click any item to toggle it immediately';
   qp.matchOnDescription = true;
-  qp.items = buildManageItems(controller);
 
-  const refresh = () => {
-    setTitle();
-    qp.items = buildManageItems(controller);
+  const changeSub = controller.onDidChange(() => {
+    if (!qp.busy) {
+      refresh();
+    }
+  });
+
+  const runAction = async (preserveId: string | undefined, fn: () => Promise<void>) => {
+    if (disposed || qp.busy) {
+      return;
+    }
+    qp.busy = true;
+    try {
+      await fn();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      vscode.window.showErrorMessage(`Hide PyCache failed: ${msg}`);
+    } finally {
+      if (!disposed) {
+        qp.busy = false;
+        refresh(preserveId);
+      }
+    }
   };
 
   qp.onDidTriggerItemButton(async (event) => {
     if (event.item.action.type === 'toggleCustom') {
-      await controller.removeAdditionalPattern(event.item.action.pattern);
-      refresh();
+      const pattern = event.item.action.pattern;
+      await runAction(undefined, async () => {
+        await controller.removeAdditionalPattern(pattern);
+      });
     }
   });
 
@@ -245,28 +304,38 @@ function openManagerQuickPick(controller: ExclusionController): void {
 
     switch (selected.action.type) {
       case 'toggleMaster':
-        await controller.toggleEnabled();
-        refresh();
+        await runAction(selected.id, async () => {
+          await controller.toggleEnabled();
+        });
         break;
-      case 'togglePreset':
-        await controller.togglePreset(selected.action.key);
-        refresh();
+      case 'togglePreset': {
+        const key = selected.action.key;
+        await runAction(selected.id, async () => {
+          await controller.togglePreset(key);
+        });
         break;
-      case 'toggleCustom':
-        await controller.toggleAdditionalPattern(selected.action.pattern);
-        refresh();
+      }
+      case 'toggleCustom': {
+        const pattern = selected.action.pattern;
+        await runAction(selected.id, async () => {
+          await controller.toggleAdditionalPattern(pattern);
+        });
         break;
+      }
       case 'enableAllPresets':
-        await controller.setAllPresets(true);
-        refresh();
+        await runAction(selected.id, async () => {
+          await controller.setAllPresets(true);
+        });
         break;
       case 'disableAllPresets':
-        await controller.setAllPresets(false);
-        refresh();
+        await runAction(selected.id, async () => {
+          await controller.setAllPresets(false);
+        });
         break;
       case 'resetPresets':
-        await controller.resetPresetsToDefaults();
-        refresh();
+        await runAction(selected.id, async () => {
+          await controller.resetPresetsToDefaults();
+        });
         break;
       case 'addPattern':
         qp.hide();
@@ -280,6 +349,8 @@ function openManagerQuickPick(controller: ExclusionController): void {
   });
 
   qp.onDidHide(() => {
+    disposed = true;
+    changeSub.dispose();
     qp.dispose();
   });
 
@@ -294,13 +365,17 @@ async function handleHideResources(
 ): Promise<void> {
   const targets = selectedUris && selectedUris.length > 0 ? selectedUris : uri ? [uri] : [];
   if (targets.length === 0) {
-    await promptAddPattern(controller);
+    await promptAddPattern(controller, scope);
     return;
   }
   let addedCount = 0;
   let lastPattern = '';
   let usedScope: ResolvedScope = scope;
   for (const target of targets) {
+    const folder = vscode.workspace.getWorkspaceFolder(target);
+    if (!folder || folder.uri.toString() === target.toString()) {
+      continue;
+    }
     const rel = vscode.workspace.asRelativePath(target, false);
     const res = await controller.hideWorkspaceResource(rel, scope);
     if (res.added && res.normalized) {
@@ -317,7 +392,15 @@ async function handleHideResources(
   }
 }
 
+let activeStorageDir: string | undefined;
+let activeWorkspaceSettingsPath: string | undefined;
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  const storageDir = context.globalStorageUri.fsPath;
+  activeStorageDir = storageDir;
+  activeWorkspaceSettingsPath = getWorkspaceSettingsTarget()?.settingsPath;
+  registerActiveHost(storageDir, process.pid, activeWorkspaceSettingsPath);
+
   const controller = new ExclusionController(createVscodeHost(context));
 
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 50);
@@ -336,20 +419,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   context.subscriptions.push(
     statusBar,
+    treeProvider,
     treeView,
     treeView.onDidChangeCheckboxState(async (event) => {
-      for (const [node, state] of event.items) {
-        const checked = state === vscode.TreeItemCheckboxState.Checked;
-        if (node.kind === 'master') {
-          const current = controller.getStateSnapshot().config.enabled;
-          if (current !== checked) {
-            await controller.toggleEnabled();
+      try {
+        for (const [node, state] of event.items) {
+          const checked = state === vscode.TreeItemCheckboxState.Checked;
+          if (node.kind === 'master') {
+            const current = controller.getStateSnapshot().config.enabled;
+            if (current !== checked) {
+              await controller.toggleEnabled();
+            }
+          } else if (node.kind === 'preset') {
+            await controller.setPreset(node.key, checked);
+          } else if (node.kind === 'custom') {
+            await controller.setAdditionalPatternEnabled(node.raw, checked);
           }
-        } else if (node.kind === 'preset') {
-          await controller.setPreset(node.key, checked);
-        } else if (node.kind === 'custom') {
-          await controller.toggleAdditionalPattern(node.raw);
         }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        vscode.window.showErrorMessage(`Hide PyCache failed: ${msg}`);
+      } finally {
+        treeProvider.refresh();
       }
     }),
     controller.onDidChange(refreshUi),
@@ -397,15 +488,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await vscode.commands.executeCommand('workbench.action.openSettings', 'hidePycache');
     }),
     vscode.workspace.onDidChangeConfiguration(async (event) => {
-      if (controller.isInternalWrite) {
-        return;
-      }
       if (event.affectsConfiguration('hidePycache')) {
         await controller.sync();
         refreshUi();
       }
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(async () => {
+      const nextWsPath = getWorkspaceSettingsTarget()?.settingsPath;
+      activeWorkspaceSettingsPath = nextWsPath;
+      registerActiveHost(storageDir, process.pid, nextWsPath);
       await controller.sync();
       refreshUi();
     })
@@ -415,4 +506,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   refreshUi();
 }
 
-export function deactivate(): void {}
+export function deactivate(): void {
+  const storageDir = activeStorageDir;
+  const workspaceSettingsPath = activeWorkspaceSettingsPath;
+  activeStorageDir = undefined;
+  activeWorkspaceSettingsPath = undefined;
+
+  if (!storageDir) {
+    return;
+  }
+
+  const { otherHostsAlive, otherHostsInSameWorkspace } = unregisterActiveHost(
+    storageDir,
+    process.pid,
+    workspaceSettingsPath
+  );
+  cleanupManifestScopes(storageDir, {
+    includeGlobal: !otherHostsAlive,
+    workspaceSettingsPath: otherHostsInSameWorkspace ? undefined : workspaceSettingsPath,
+  });
+}

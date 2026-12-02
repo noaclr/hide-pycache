@@ -13,12 +13,18 @@ export type HiddenTreeNode =
   | { kind: 'preset'; key: PresetKey }
   | { kind: 'custom'; raw: string; normalized: string };
 
-export class HiddenTreeDataProvider implements vscode.TreeDataProvider<HiddenTreeNode> {
+export class HiddenTreeDataProvider
+  implements vscode.TreeDataProvider<HiddenTreeNode>, vscode.Disposable
+{
   private readonly onDidChangeTreeDataEmitter =
     new vscode.EventEmitter<HiddenTreeNode | undefined | void>();
   public readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
 
   constructor(private readonly controller: ExclusionController) {}
+
+  public dispose(): void {
+    this.onDidChangeTreeDataEmitter.dispose();
+  }
 
   public refresh(): void {
     this.onDidChangeTreeDataEmitter.fire();
@@ -33,6 +39,7 @@ export class HiddenTreeDataProvider implements vscode.TreeDataProvider<HiddenTre
           config.enabled ? 'Hiding Enabled' : 'Hiding Disabled',
           vscode.TreeItemCollapsibleState.None
         );
+        item.id = 'hidePycache:master';
         item.description = `${activePatterns.length} active`;
         item.checkboxState = config.enabled
           ? vscode.TreeItemCheckboxState.Checked
@@ -48,6 +55,7 @@ export class HiddenTreeDataProvider implements vscode.TreeDataProvider<HiddenTre
           isPresets ? 'Built-in Presets' : 'Custom Patterns',
           vscode.TreeItemCollapsibleState.Expanded
         );
+        item.id = `hidePycache:group:${element.group}`;
         if (!isPresets) {
           item.description = `${config.additionalPatterns.length}`;
         }
@@ -58,6 +66,7 @@ export class HiddenTreeDataProvider implements vscode.TreeDataProvider<HiddenTre
         const def = PRESET_DEFINITIONS.find((p) => p.key === element.key)!;
         const on = isPresetEnabled(config.presets, def.key);
         const item = new vscode.TreeItem(def.label, vscode.TreeItemCollapsibleState.None);
+        item.id = `hidePycache:preset:${def.key}`;
         item.description = def.description;
         item.checkboxState = on
           ? vscode.TreeItemCheckboxState.Checked
@@ -77,6 +86,7 @@ export class HiddenTreeDataProvider implements vscode.TreeDataProvider<HiddenTre
           element.normalized,
           vscode.TreeItemCollapsibleState.None
         );
+        item.id = `hidePycache:custom:${element.normalized}`;
         const patternScope = this.controller.getCustomPatternScope(element.raw);
         const scopeTag =
           patternScope === 'both'

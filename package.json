@@ -2,7 +2,7 @@
   "name": "hide-pycache",
   "displayName": "Hide PyCache & Files",
   "description": "Hide __pycache__, Python caches, node_modules, .venv, and any folder or glob from Explorer with one-click toggles.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "publisher": "noaclr",
   "license": "MIT",
   "repository": {
@@ -16,6 +16,16 @@
   "icon": "assets/icon.png",
   "engines": {
     "vscode": "^1.85.0"
+  },
+  "extensionKind": [
+    "ui",
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Global hidden folder presets remain active; workspace-level settings are disabled in Restricted Mode."
+    }
   },
   "categories": [
     "Other"
@@ -112,16 +122,27 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "hidePycache.hideResourceWorkspace",
+          "when": "false"
+        },
+        {
+          "command": "hidePycache.hideResourceGlobal",
+          "when": "false"
+        }
+      ],
       "explorer/context": [
         {
           "submenu": "hidePycache.hideSubmenu",
-          "when": "config.hidePycache.showContextMenu",
+          "when": "config.hidePycache.showContextMenu && !explorerResourceIsRoot",
           "group": "7_modification@100"
         }
       ],
       "hidePycache.hideSubmenu": [
         {
           "command": "hidePycache.hideResourceWorkspace",
+          "when": "workspaceFolderCount > 0",
           "group": "1_scope@1"
         },
         {
@@ -207,15 +228,17 @@
         },
         "hidePycache.additionalPatterns": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
             "type": "string"
           },
           "default": [],
           "order": 3,
-          "description": "Custom folder names, paths, or glob patterns to hide (e.g. 'dist', 'build', '**/*.log'). Bare names without '/' or '*' match anywhere as '**/name'."
+          "description": "Custom folder names, paths, or glob patterns to hide (e.g. 'dist', 'build', '**/*.log'). Bare names without '/' or '*' match anywhere as '**/name'; prefix with './' for workspace-root only."
         },
         "hidePycache.disabledPatterns": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
             "type": "string"
           },
@@ -271,10 +294,12 @@
     }
   },
   "scripts": {
-    "compile": "tsc -p ./",
+    "compile": "node -e \"require('fs').rmSync('out',{recursive:true,force:true})\" && tsc -p ./",
     "watch": "tsc -watch -p ./",
     "test": "npm run compile && node --test out/test/**/*.test.js",
-    "lint": "tsc --noEmit -p ./"
+    "lint": "tsc --noEmit -p ./",
+    "vscode:prepublish": "npm run compile",
+    "vscode:uninstall": "node ./out/uninstall.js"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
