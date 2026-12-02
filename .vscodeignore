@@ -1,0 +1,12 @@
+.vscode/**
+.vscode-test/**
+.backups/**
+.tmp/**
+assets/*.svg
+src/**
+out/test/**
+.gitignore
+tsconfig.json
+**/*.map
+**/*.ts
+*.vsix

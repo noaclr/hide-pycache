@@ -1,0 +1,284 @@
+{
+  "name": "hide-pycache",
+  "displayName": "Hide PyCache & Files",
+  "description": "Hide __pycache__, Python caches, node_modules, .venv, and any folder or glob from Explorer with one-click toggles.",
+  "version": "1.0.0",
+  "publisher": "noaclr",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/noaclr/hide-pycache.git"
+  },
+  "bugs": {
+    "url": "https://github.com/noaclr/hide-pycache/issues"
+  },
+  "homepage": "https://github.com/noaclr/hide-pycache#readme",
+  "icon": "assets/icon.png",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "pycache",
+    "hide files",
+    "hide folders",
+    "files.exclude",
+    "clean explorer"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "views": {
+      "explorer": [
+        {
+          "id": "hidePycache.explorerView",
+          "name": "Hidden Folders",
+          "visibility": "collapsed",
+          "when": "config.hidePycache.uiLocation == 'sidebar' || config.hidePycache.uiLocation == 'both'"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "hidePycache.toggle",
+        "title": "Toggle Hidden Files & Folders",
+        "category": "Hide PyCache",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "hidePycache.manage",
+        "title": "Manage Hidden Files & Folders",
+        "category": "Hide PyCache",
+        "icon": "$(list-filter)"
+      },
+      {
+        "command": "hidePycache.hideResourceWorkspace",
+        "title": "Hide in Workspace",
+        "category": "Hide PyCache",
+        "icon": "$(folder)"
+      },
+      {
+        "command": "hidePycache.hideResourceGlobal",
+        "title": "Hide Globally (All Workspaces)",
+        "category": "Hide PyCache",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "hidePycache.addPattern",
+        "title": "Add Folder or Pattern to Hide",
+        "category": "Hide PyCache",
+        "icon": "$(add)"
+      },
+      {
+        "command": "hidePycache.removePattern",
+        "title": "Remove Hidden Folder or Pattern",
+        "category": "Hide PyCache",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "hidePycache.enableAllPresets",
+        "title": "Enable All Presets",
+        "category": "Hide PyCache",
+        "icon": "$(check-all)"
+      },
+      {
+        "command": "hidePycache.disableAllPresets",
+        "title": "Disable All Presets",
+        "category": "Hide PyCache",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "hidePycache.resetPresets",
+        "title": "Reset Presets to Defaults",
+        "category": "Hide PyCache",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "hidePycache.openSettings",
+        "title": "Open Settings",
+        "category": "Hide PyCache",
+        "icon": "$(gear)"
+      }
+    ],
+    "submenus": [
+      {
+        "id": "hidePycache.hideSubmenu",
+        "label": "Hide in Explorer",
+        "icon": "$(eye-closed)"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "submenu": "hidePycache.hideSubmenu",
+          "when": "config.hidePycache.showContextMenu",
+          "group": "7_modification@100"
+        }
+      ],
+      "hidePycache.hideSubmenu": [
+        {
+          "command": "hidePycache.hideResourceWorkspace",
+          "group": "1_scope@1"
+        },
+        {
+          "command": "hidePycache.hideResourceGlobal",
+          "group": "1_scope@2"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "hidePycache.toggle",
+          "when": "view == hidePycache.explorerView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "hidePycache.addPattern",
+          "when": "view == hidePycache.explorerView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "hidePycache.openSettings",
+          "when": "view == hidePycache.explorerView",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "hidePycache.removePattern",
+          "when": "view == hidePycache.explorerView && viewItem == customPattern",
+          "group": "inline"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Hide PyCache & Files",
+      "properties": {
+        "hidePycache.enabled": {
+          "type": "boolean",
+          "default": true,
+          "order": 1,
+          "description": "Master switch to hide or show all configured files and folders."
+        },
+        "hidePycache.presets": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "pycache",
+              "pyc",
+              "pytestCache",
+              "mypyCache",
+              "ruffCache",
+              "eggInfo",
+              "osJunk",
+              "coverage",
+              "venv",
+              "nodeModules"
+            ],
+            "enumDescriptions": [
+              "Hide __pycache__ folders (**/__pycache__)",
+              "Hide compiled Python bytecode (**/*.pyc, **/*.pyo, **/*.pyd)",
+              "Hide .pytest_cache folders (**/.pytest_cache)",
+              "Hide .mypy_cache folders (**/.mypy_cache)",
+              "Hide .ruff_cache folders (**/.ruff_cache)",
+              "Hide Python packaging metadata (**/*.egg-info, **/.eggs)",
+              "Hide OS metadata files (**/.DS_Store, **/Thumbs.db)",
+              "Hide Python coverage artifacts (**/.coverage, **/htmlcov)",
+              "Hide Python virtual environments (**/.venv, **/venv)",
+              "Hide node_modules folders (**/node_modules)"
+            ]
+          },
+          "default": [
+            "pycache",
+            "pyc",
+            "pytestCache",
+            "mypyCache",
+            "ruffCache",
+            "eggInfo",
+            "osJunk"
+          ],
+          "order": 2,
+          "description": "Built-in cache and clutter presets to hide. Use the Explorer 'Hidden Folders' panel or status bar menu for one-click checkboxes."
+        },
+        "hidePycache.additionalPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "order": 3,
+          "description": "Custom folder names, paths, or glob patterns to hide (e.g. 'dist', 'build', '**/*.log'). Bare names without '/' or '*' match anywhere as '**/name'."
+        },
+        "hidePycache.disabledPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "order": 4,
+          "description": "Patterns from additionalPatterns that are temporarily toggled off."
+        },
+        "hidePycache.syncSearchExclude": {
+          "type": "boolean",
+          "default": false,
+          "order": 5,
+          "description": "Also apply managed exclusions to search.exclude."
+        },
+        "hidePycache.uiLocation": {
+          "type": "string",
+          "enum": [
+            "statusBar",
+            "sidebar",
+            "both",
+            "none"
+          ],
+          "enumDescriptions": [
+            "Show only the bottom-right status bar button (e.g. '11 hidden')",
+            "Show only the collapsible 'Hidden Folders' panel in the Explorer sidebar",
+            "Show both the status bar button and the Explorer sidebar panel",
+            "Hide both UI controls (use Command Palette or right-click menu)"
+          ],
+          "default": "statusBar",
+          "order": 6,
+          "description": "Where to place the quick-toggle UI."
+        },
+        "hidePycache.showContextMenu": {
+          "type": "boolean",
+          "default": true,
+          "order": 7,
+          "description": "Show the 'Hide in Explorer' submenu when right-clicking files or folders in the Explorer."
+        },
+        "hidePycache.targetScope": {
+          "type": "string",
+          "enum": [
+            "global",
+            "workspace"
+          ],
+          "enumDescriptions": [
+            "Save presets and toggles in User (Global) settings so Git repos stay clean; workspace-only right-click hides still save per workspace",
+            "Save presets and toggles in the current Workspace's .vscode/settings.json"
+          ],
+          "default": "global",
+          "order": 8,
+          "description": "Where presets and quick-toggle changes are saved."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node --test out/test/**/*.test.js",
+    "lint": "tsc --noEmit -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.7.0"
+  }
+}
